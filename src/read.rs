@@ -6,9 +6,11 @@ use std::path::Path;
 
 use arrow::array::{Array, ArrayRef, AsArray, BooleanArray, GenericStringArray, Int64Array, ListArray, RecordBatch, StringViewArray};
 use arrow::compute::filter_record_batch;
-use arrow::datatypes::DataType;
+use std::sync::Arc;
+
+use arrow::datatypes::{DataType, Field, Schema};
 use parquet::arrow::ProjectionMask;
-use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+use parquet::arrow::arrow_reader::{ArrowReaderOptions, ParquetRecordBatchReaderBuilder};
 
 /// A string column, resolved to its Arrow type once; a missing column reads as all NULL.
 #[derive(Clone)]
@@ -110,13 +112,29 @@ pub fn columns(s: &str, field: &str) -> Vec<String> {
 /// The batches of a month file holding rows of stream `s`, with only the columns it needs.
 pub fn month(path: &Path, s: &str, field: &str) -> Result<Vec<Cols>, String> {
     let f = fs::File::open(path).map_err(|e| e.to_string())?;
-    let b = ParquetRecordBatchReaderBuilder::try_new(f).map_err(|e| e.to_string())?;
+    // Top-level string columns are read as LargeUtf8 (i64 offsets). With Utf8 (i32 offsets) one batch of tool
+    // bodies over 2 GiB fails with "index overflow decoding byte array" (2026-11 on m5: one 12 GB row group,
+    // body 16.7 GB uncompressed). Str already reads LargeUtf8.
+    let schema = ParquetRecordBatchReaderBuilder::try_new(f.try_clone().map_err(|e| e.to_string())?)
+        .map_err(|e| e.to_string())?
+        .schema()
+        .clone();
+    let wide: Vec<Field> = schema
+        .fields()
+        .iter()
+        .map(|x| match x.data_type() {
+            DataType::Utf8 => x.as_ref().clone().with_data_type(DataType::LargeUtf8),
+            _ => x.as_ref().clone(),
+        })
+        .collect();
+    let opts = ArrowReaderOptions::new().with_schema(Arc::new(Schema::new_with_metadata(wide, schema.metadata().clone())));
+    let b = ParquetRecordBatchReaderBuilder::try_new_with_options(f, opts).map_err(|e| e.to_string())?;
     let want = columns(s, field);
     let idx: Vec<usize> = want.iter().filter_map(|n| b.schema().index_of(n).ok()).collect();
     let mask = ProjectionMask::roots(b.parquet_schema(), idx);
     let rd = b
         .with_projection(mask)
-        .with_batch_size(32_768)
+        .with_batch_size(8_192)
         .build()
         .map_err(|e| e.to_string())?;
     let mut out = vec![];
